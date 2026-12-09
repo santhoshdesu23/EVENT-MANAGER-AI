@@ -25,9 +25,27 @@ export const COOLDOWN_MS = {
 } as const;
 
 const blockedUntil = new Map<string, number>();
+const blockedKeyUntil = new Map<string, { until: number; reason: 'quota' | 'authentication' }>();
 
 export function resetModelHealth(): void {
   blockedUntil.clear();
+  blockedKeyUntil.clear();
+}
+
+export function apiKeys(): string[] {
+  const keys: string[] = [];
+  for (const part of (process.env.GEMINI_API_KEY ?? '').split(',')) {
+    const trimmed = part.trim();
+    if (trimmed) keys.push(trimmed);
+  }
+  const numbered = Object.keys(process.env)
+    .filter((name) => /^GEMINI_API_KEY_\d+$/.test(name))
+    .sort((a, b) => Number(a.slice(15)) - Number(b.slice(15)));
+  for (const name of numbered) {
+    const value = String(process.env[name]).trim();
+    if (value) keys.push(value);
+  }
+  return [...new Set(keys)];
 }
 
 export function modelChain(): string[] {
@@ -39,21 +57,37 @@ export function modelChain(): string[] {
 }
 
 const availableAt = (model: string) => blockedUntil.get(model) ?? 0;
+const keyAvailableAt = (key: string) => blockedKeyUntil.get(key)?.until ?? 0;
 
-function attemptOrder(now: number): string[] {
-  const chain = modelChain();
-  const ready = chain.filter((model) => availableAt(model) <= now);
-  return ready.length > 0 ? ready : [...chain].sort((a, b) => availableAt(a) - availableAt(b));
+function sortByReady(items: readonly string[], readyAt: (item: string) => number, now: number) {
+  const ready = items.filter((item) => readyAt(item) <= now);
+  return ready.length > 0 ? ready : [...items].sort((a, b) => readyAt(a) - readyAt(b));
 }
 
-function cooldownFor(error: unknown): number | null {
-  if (error instanceof AttemptTimeout) return COOLDOWN_MS.slow;
+type ClassifiedFailure =
+  | { scope: 'key'; cooldown: number; reason: 'quota' | 'authentication' }
+  | { scope: 'model'; cooldown: number }
+  | { scope: 'none'; cooldown: 0 };
+
+function classifyFailure(error: unknown): ClassifiedFailure {
+  if (error instanceof AttemptTimeout) {
+    return { scope: 'model', cooldown: COOLDOWN_MS.slow };
+  }
   const status =
     typeof error === 'object' && error !== null && 'status' in error ? error.status : null;
-  if (status === 429) return COOLDOWN_MS.quota;
-  if (status === 500 || status === 503) return COOLDOWN_MS.busy;
-  if (status === 404) return COOLDOWN_MS.retired;
-  return null;
+  if (status === 429) return { scope: 'key', cooldown: COOLDOWN_MS.quota, reason: 'quota' };
+  if (
+    status === 401 ||
+    status === 403 ||
+    (status === 400 && error instanceof Error && /api.?key/i.test(error.message))
+  ) {
+    return { scope: 'key', cooldown: COOLDOWN_MS.retired, reason: 'authentication' };
+  }
+  if (status === 500 || status === 503) {
+    return { scope: 'model', cooldown: COOLDOWN_MS.busy };
+  }
+  if (status === 404) return { scope: 'model', cooldown: COOLDOWN_MS.retired };
+  return { scope: 'none', cooldown: 0 };
 }
 
 export function thinkingFor(model: string): ThinkingConfig {
@@ -146,28 +180,46 @@ async function attempt(
 }
 
 export async function callModel(request: ModelRequest): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new ApiFailure(503, 'AI_UNAVAILABLE');
-  const ai = new GoogleGenAI({ apiKey });
+  const keys = apiKeys();
+  if (keys.length === 0) throw new ApiFailure(503, 'AI_UNAVAILABLE');
   const deadline = Date.now() + (request.timeoutMs ?? MODEL_TIMEOUT_MS);
   let timedOut = false;
-  for (const model of attemptOrder(Date.now())) {
-    if (request.signal?.aborted) throw new ApiFailure(499, 'INTERNAL');
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    try {
-      const text = await attempt(ai, model, request, deadline);
-      blockedUntil.delete(model);
-      request.onEvent?.({ type: 'model', model });
-      return text;
-    } catch (error) {
-      if (error instanceof CancelledError) throw new ApiFailure(499, 'INTERNAL');
-      if (error instanceof AttemptTimeout) timedOut = true;
-      const cooldown = cooldownFor(error);
-      if (cooldown !== null) blockedUntil.set(model, Date.now() + cooldown);
+  const failedKeys = new Set<string>();
+
+  for (const model of sortByReady(modelChain(), availableAt, Date.now())) {
+    const currentKeys = sortByReady(
+      keys.filter((key) => !failedKeys.has(key)),
+      keyAvailableAt,
+      Date.now(),
+    );
+    for (const key of currentKeys) {
+      if (request.signal?.aborted) throw new ApiFailure(499, 'INTERNAL');
+      if (deadline - Date.now() <= 0) break;
+      try {
+        const text = await attempt(new GoogleGenAI({ apiKey: key }), model, request, deadline);
+        blockedUntil.delete(model);
+        blockedKeyUntil.delete(key);
+        request.onEvent?.({ type: 'model', model });
+        return text;
+      } catch (error) {
+        if (error instanceof CancelledError) throw new ApiFailure(499, 'INTERNAL');
+        if (error instanceof AttemptTimeout) timedOut = true;
+        const failure = classifyFailure(error);
+        if (failure.scope === 'key') {
+          failedKeys.add(key);
+          blockedKeyUntil.set(key, {
+            until: Date.now() + failure.cooldown,
+            reason: failure.reason,
+          });
+          continue;
+        }
+        if (failure.scope === 'model') blockedUntil.set(model, Date.now() + failure.cooldown);
+        break;
+      }
     }
+    if (deadline - Date.now() <= 0) break;
   }
-  if (timedOut) throw new ApiFailure(504, 'AI_TIMEOUT');
+  if (timedOut || Date.now() >= deadline) throw new ApiFailure(504, 'AI_TIMEOUT');
   console.error('gemini: every model failed');
   throw new ApiFailure(503, 'AI_UNAVAILABLE');
 }

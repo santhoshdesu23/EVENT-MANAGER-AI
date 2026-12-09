@@ -13,14 +13,19 @@ interface Chunk {
   candidates?: { content?: { parts?: Part[] } }[];
 }
 const generateContentStream = vi.fn<(request: GenerateRequest) => Promise<AsyncIterable<Chunk>>>();
+const constructedKeys: (string | undefined)[] = [];
 vi.mock('@google/genai', () => ({
   ThinkingLevel: { MEDIUM: 'MEDIUM' },
   GoogleGenAI: class {
+    constructor(opts?: { apiKey?: string }) {
+      constructedKeys.push(opts?.apiKey);
+    }
     models = { generateContentStream };
   },
 }));
 
 import {
+  apiKeys,
   callModel,
   DEFAULT_CHAIN,
   DEFAULT_MODEL,
@@ -57,14 +62,31 @@ const never = () => new Promise<AsyncIterable<Chunk>>(() => undefined);
 const calledModels = () => generateContentStream.mock.calls.map((c) => c[0].model);
 
 describe('callModel', () => {
+  const savedKeys: Record<string, string | undefined> = {};
   beforeEach(() => {
+    for (const k of Object.keys(process.env)) {
+      if (k.startsWith('GEMINI_API_KEY')) {
+        savedKeys[k] = process.env[k];
+        Reflect.deleteProperty(process.env, k);
+      }
+    }
     generateContentStream.mockReset();
+    constructedKeys.length = 0;
     resetModelHealth();
     vi.stubEnv('GEMINI_API_KEY', 'test-key');
     vi.stubEnv('GEMINI_MODEL', '');
   });
   afterEach(() => {
     vi.unstubAllEnvs();
+    for (const k of Object.keys(process.env)) {
+      if (k.startsWith('GEMINI_API_KEY') && !(k in savedKeys)) {
+        Reflect.deleteProperty(process.env, k);
+      }
+    }
+    for (const [k, v] of Object.entries(savedKeys)) {
+      if (v === undefined) Reflect.deleteProperty(process.env, k);
+      else process.env[k] = v;
+    }
     vi.useRealTimers();
   });
 
@@ -76,6 +98,7 @@ describe('callModel', () => {
   it('uses JSON mode, thought summaries and the first model of the chain', async () => {
     generateContentStream.mockResolvedValue(answer('{"a":1}'));
     await expect(callModel(req)).resolves.toBe('{"a":1}');
+    expect(constructedKeys).toEqual(['test-key']);
     const arg = generateContentStream.mock.calls[0]?.[0];
     expect(arg?.model).toBe(DEFAULT_MODEL);
     expect(arg?.config.responseMimeType).toBe('application/json');
@@ -109,12 +132,12 @@ describe('callModel', () => {
     await expect(callModel(req)).resolves.toBe('{}');
   });
 
-  it('fails over down the whole chain on quota, busy, retired and unexpected errors', async () => {
-    for (const code of [429, 503, 404, 500]) {
+  it('fails over down the model chain on model-scoped and unexpected errors', async () => {
+    for (const code of [503, 404, 500, 503]) {
       generateContentStream.mockRejectedValueOnce(status(code));
     }
     generateContentStream.mockRejectedValueOnce(new Error('bad request'));
-    generateContentStream.mockRejectedValueOnce(status(429));
+    generateContentStream.mockRejectedValueOnce(status(503));
     generateContentStream.mockResolvedValueOnce(answer('{"ok":1}'));
     const events: unknown[] = [];
     await expect(callModel({ ...req, onEvent: (e) => events.push(e) })).resolves.toBe('{"ok":1}');
@@ -170,6 +193,15 @@ describe('callModel', () => {
     expect(await pending).toMatchObject({ status: 504, code: 'AI_TIMEOUT' });
   });
 
+  it('does not start another key after the shared API deadline expires', async () => {
+    vi.stubEnv('GEMINI_API_KEY_1', 'fallback-key');
+    await expect(callModel({ ...req, timeoutMs: 0 })).rejects.toMatchObject({
+      status: 504,
+      code: 'AI_TIMEOUT',
+    });
+    expect(constructedKeys).toEqual([]);
+  });
+
   it('bounds slow trickling streams against the overall timeoutMs deadline', async () => {
     vi.useFakeTimers();
     async function* trickle(): AsyncGenerator<Chunk> {
@@ -221,17 +253,8 @@ describe('callModel', () => {
     await expect(pending).resolves.toMatchObject({ status: 504, code: 'AI_TIMEOUT' });
   });
 
-  it('remembers a retired or out-of-quota model and starts with the next one', async () => {
+  it('remembers a retired model and starts with the next one', async () => {
     generateContentStream.mockRejectedValueOnce(status(404)).mockResolvedValue(answer('{}'));
-    await callModel(req);
-    generateContentStream.mockReset();
-    generateContentStream.mockResolvedValue(answer('{}'));
-    await callModel(req);
-    expect(calledModels()[0]).toBe(SECOND);
-
-    resetModelHealth();
-    generateContentStream.mockReset();
-    generateContentStream.mockRejectedValueOnce(status(429)).mockResolvedValue(answer('{}'));
     await callModel(req);
     generateContentStream.mockReset();
     generateContentStream.mockResolvedValue(answer('{}'));
@@ -274,6 +297,112 @@ describe('callModel', () => {
     } finally {
       if (saved !== undefined) process.env.GEMINI_MODEL = saved;
     }
+  });
+
+  it('collects one, three and four configured slots in order, skipping empty and duplicate keys', () => {
+    expect(apiKeys()).toEqual(['test-key']);
+    vi.stubEnv('GEMINI_API_KEY', ' key-main ');
+    vi.stubEnv('GEMINI_API_KEY_1', 'key-1');
+    vi.stubEnv('GEMINI_API_KEY_2', '  ');
+    vi.stubEnv('GEMINI_API_KEY_3', 'key-3');
+    expect(apiKeys()).toEqual(['key-main', 'key-1', 'key-3']);
+    vi.stubEnv('GEMINI_API_KEY_2', 'key-2');
+    expect(apiKeys()).toEqual(['key-main', 'key-1', 'key-2', 'key-3']);
+    vi.stubEnv('GEMINI_API_KEY_3', 'key-main');
+    expect(apiKeys()).toEqual(['key-main', 'key-1', 'key-2']);
+    vi.stubEnv('GEMINI_API_KEY', '');
+    vi.stubEnv('GEMINI_API_KEY_1', '');
+    vi.stubEnv('GEMINI_API_KEY_2', '');
+    vi.stubEnv('GEMINI_API_KEY_3', '');
+    expect(apiKeys()).toEqual([]);
+  });
+
+  it.each([429, 401, 403])('falls back from the primary key on HTTP %i', async (code) => {
+    vi.stubEnv('GEMINI_API_KEY_1', 'fallback-key');
+    generateContentStream
+      .mockRejectedValueOnce(status(code))
+      .mockResolvedValueOnce(answer('{"ok":2}'));
+
+    await expect(callModel(req)).resolves.toBe('{"ok":2}');
+    expect(calledModels()).toEqual([DEFAULT_MODEL, DEFAULT_MODEL]);
+    expect(constructedKeys).toEqual(['test-key', 'fallback-key']);
+  });
+
+  it('uses a third key after the first two keys fail and does not retry exhausted keys per model', async () => {
+    vi.stubEnv('GEMINI_API_KEY_1', 'key-1');
+    vi.stubEnv('GEMINI_API_KEY_2', 'key-2');
+    generateContentStream
+      .mockRejectedValueOnce(status(429))
+      .mockRejectedValueOnce(status(401))
+      .mockResolvedValueOnce(answer('{"ok":3}'));
+
+    await expect(callModel(req)).resolves.toBe('{"ok":3}');
+    expect(constructedKeys).toEqual(['test-key', 'key-1', 'key-2']);
+    expect(calledModels()).toEqual([DEFAULT_MODEL, DEFAULT_MODEL, DEFAULT_MODEL]);
+  });
+
+  it('rotates past unauthorized or invalid-key errors and ignores non-key 400 errors', async () => {
+    delete process.env.GEMINI_API_KEY;
+    vi.stubEnv('GEMINI_API_KEY_1', 'bad-1');
+    vi.stubEnv('GEMINI_API_KEY_2', 'bad-2');
+    vi.stubEnv('GEMINI_API_KEY_3', 'good-3');
+    const badApiKey400 = Object.assign(new Error('API key not valid'), { status: 400 });
+    generateContentStream
+      .mockRejectedValueOnce(badApiKey400)
+      .mockRejectedValueOnce(status(403))
+      .mockResolvedValueOnce(answer('{"ok":3}'));
+
+    await expect(callModel(req)).resolves.toBe('{"ok":3}');
+    expect(constructedKeys).toEqual(['bad-1', 'bad-2', 'good-3']);
+
+    // Also covers non-Error status=400 and status=401 branches cleanly.
+    resetModelHealth();
+    constructedKeys.length = 0;
+    generateContentStream
+      .mockRejectedValueOnce(status(401))
+      .mockRejectedValueOnce({ status: 400 })
+      .mockResolvedValueOnce(answer('{"ok":4}'));
+    await expect(callModel(req)).resolves.toBe('{"ok":4}');
+    expect(calledModels().slice(-1)).toEqual([SECOND]);
+  });
+
+  it('retries cooling keys in earliest-ready order when every key hits quota on a model', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    delete process.env.GEMINI_API_KEY;
+    vi.stubEnv('GEMINI_API_KEY_1', 'k1');
+    vi.stubEnv('GEMINI_API_KEY_2', 'k2');
+    generateContentStream.mockRejectedValue(status(429));
+    await expect(callModel(req)).rejects.toMatchObject({ status: 503, code: 'AI_UNAVAILABLE' });
+    spy.mockRestore();
+
+    generateContentStream.mockReset().mockResolvedValue(answer('{"recovered":1}'));
+    await expect(callModel(req)).resolves.toBe('{"recovered":1}');
+  });
+
+  it('returns a safe error when every configured key fails without logging credentials', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.stubEnv('GEMINI_API_KEY_1', 'fallback-1');
+    vi.stubEnv('GEMINI_API_KEY_2', 'fallback-2');
+    generateContentStream
+      .mockRejectedValueOnce(status(429))
+      .mockRejectedValueOnce(status(401))
+      .mockRejectedValueOnce(status(403));
+
+    const error = await callModel(req).catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ status: 503, code: 'AI_UNAVAILABLE' });
+    expect((error as Error).message).not.toMatch(/test-key|fallback-1|fallback-2/);
+    expect(spy.mock.calls.flat().join(' ')).not.toMatch(/test-key|fallback-1|fallback-2/);
+    expect(constructedKeys).toEqual(['test-key', 'fallback-1', 'fallback-2']);
+    spy.mockRestore();
+  });
+
+  it('does not rotate keys for an ordinary malformed-request 400', async () => {
+    vi.stubEnv('GEMINI_API_KEY_1', 'fallback-key');
+    generateContentStream
+      .mockRejectedValueOnce(status(400))
+      .mockResolvedValueOnce(answer('{"ok":4}'));
+    await expect(callModel(req)).resolves.toBe('{"ok":4}');
+    expect(constructedKeys).toEqual(['test-key', 'test-key']);
   });
 });
 

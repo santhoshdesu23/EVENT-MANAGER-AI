@@ -60,7 +60,7 @@ Users can also regenerate an individual deliverable (`Schedule`, `Budget`, or `C
 
 Server-side protections enforced across `api/_lib/http.ts` and `vercel.json`:
 
-- **Server-only secrets**: `GEMINI_API_KEY` is read strictly on the backend (`api/_lib/gemini.ts`) and never exposed to client bundles (`VITE_` prefixes forbidden by `tests/quality/hygiene.test.ts`); `.env` is excluded via `.gitignore`.
+- **Server-only secrets**: `GEMINI_API_KEY` (and optional numbered fallback keys `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2`, `GEMINI_API_KEY_3`) are read strictly on the backend (`api/_lib/model.ts` / `api/_lib/gemini.ts`) with automatic key rotation when a key hits quota (`429`) or auth limits; never exposed to client bundles (`VITE_` prefixes forbidden by `tests/quality/hygiene.test.ts`); `.env` is excluded via `.gitignore`.
 - **Dependency hygiene**: Production dependency `ws` updated to `8.23.1` (`npm audit --omit=dev` exits `0` with `0` vulnerabilities).
 - **Request & output validation**: `POST`-only enforcement, `Origin` verification, body byte caps, per-IP rate limiting, Zod validation on requests and streamed AI JSON, and `<user_text>` prompt-injection delimiters.
 - **Security headers**: Strict Content Security Policy (`script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`), HSTS, COOP, `X-Frame-Options: DENY`, and `nosniff` configured in `vercel.json` and `vite.config.ts` preview server.
@@ -88,6 +88,10 @@ Copy `.env.example` to `.env` locally (never commit `.env`):
 
 ```env
 GEMINI_API_KEY=your_gemini_api_key
+# Optional numbered fallback keys when one key hits a rate/quota limit:
+# GEMINI_API_KEY_1=
+# GEMINI_API_KEY_2=
+# GEMINI_API_KEY_3=
 # Optional overrides:
 # GEMINI_MODEL=
 # KV_REST_API_URL=
@@ -117,7 +121,7 @@ npm run e2e           # Playwright Chromium + axe E2E checks against vite previe
 
 1. Push this directory (`cleb-planner/`) as the **root directory (`./`)** of your GitHub repository.
 2. Import the repository into **Vercel** (Framework Preset: **Vite**, Build Command: `npm run build`, Output Directory: `dist`).
-3. Set **`GEMINI_API_KEY`** in **Vercel Project Settings -> Environment Variables** (plus optional `GEMINI_MODEL`, `KV_REST_API_URL`, `KV_REST_API_TOKEN`).
+3. Set **`GEMINI_API_KEY`** (and/or **`GEMINI_API_KEY_1`**, **`GEMINI_API_KEY_2`**, **`GEMINI_API_KEY_3`** for quota fallback) in **Vercel Project Settings -> Environment Variables** (plus optional `GEMINI_MODEL`, `KV_REST_API_URL`, `KV_REST_API_TOKEN`).
 4. Deploy — Vercel automatically builds `dist/` and deploys all 8 serverless endpoints under `api/*.ts` with `vercel.json` headers and `60s` function duration.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/TESTING.md](docs/TESTING.md), [docs/ACCESSIBILITY.md](docs/ACCESSIBILITY.md), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [SECURITY.md](SECURITY.md), and [CONTRIBUTING.md](CONTRIBUTING.md) for deeper guides.

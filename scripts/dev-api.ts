@@ -109,6 +109,9 @@ async function handleApi(
 
 const ENV_KEYS = [
   'GEMINI_API_KEY',
+  'GEMINI_API_KEY_1',
+  'GEMINI_API_KEY_2',
+  'GEMINI_API_KEY_3',
   'GEMINI_MODEL',
   'KV_REST_API_URL',
   'KV_REST_API_TOKEN',
@@ -123,7 +126,8 @@ export function devApi(): Plugin {
     apply: 'serve',
     configureServer(server) {
       const env = loadEnv('development', process.cwd(), '');
-      for (const key of ENV_KEYS) {
+      const numberedKeys = Object.keys(env).filter((k) => /^GEMINI_API_KEY_\d+$/.test(k));
+      for (const key of new Set([...ENV_KEYS, ...numberedKeys])) {
         if (env[key] && !process.env[key]) process.env[key] = env[key];
       }
       server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
